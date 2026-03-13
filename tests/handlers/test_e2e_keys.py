@@ -32,10 +32,12 @@ from synapse.api.constants import RoomEncryptionAlgorithms
 from synapse.api.errors import Codes, SynapseError
 from synapse.appservice import ApplicationService
 from synapse.handlers.device import DeviceWriterHandler
+from synapse.handlers.e2e_keys import ONE_TIME_KEY_UPLOAD
 from synapse.server import HomeServer
 from synapse.storage.databases.main.appservice import _make_exclusive_regex
 from synapse.types import JsonDict, UserID
 from synapse.util.clock import Clock
+from synapse.util.duration import Duration
 
 from tests import unittest
 from tests.unittest import override_config
@@ -148,6 +150,42 @@ class E2eKeysHandlerTestCase(unittest.HomeserverTestCase):
             ),
             SynapseError,
         )
+
+    def test_upload_one_time_keys_fails_fast_if_lock_is_stuck(self) -> None:
+        local_user = "@boris:" + self.hs.hostname
+        device_id = "xyz"
+        lock_key = f"{local_user}_{device_id}"
+
+        lock = self.handler._worker_lock_handler.acquire_lock(
+            ONE_TIME_KEY_UPLOAD, lock_key
+        )
+        self.get_success(lock.__aenter__())
+
+        try:
+            with mock.patch(
+                "synapse.handlers.e2e_keys._ONE_TIME_KEY_UPLOAD_LOCK_TIMEOUT",
+                Duration(milliseconds=100),
+            ):
+                failure = self.get_failure(
+                    self.handler.upload_keys_for_user(
+                        local_user,
+                        device_id,
+                        {"one_time_keys": {"alg1:k1": "key1"}},
+                    ),
+                    SynapseError,
+                )
+
+            err = failure.value
+            self.assertEqual(err.code, 503)
+            self.assertEqual(err.errcode, Codes.UNKNOWN)
+            error_body = err.error_dict(None)
+            self.assertEqual(error_body["lock_name"], ONE_TIME_KEY_UPLOAD)
+            self.assertEqual(error_body["retry_after_ms"], 100)
+            self.assertIsNotNone(err.headers)
+            assert err.headers is not None
+            self.assertEqual(err.headers["Retry-After"], "1")
+        finally:
+            self.get_success(lock.__aexit__(None, None, None))
 
     def test_claim_one_time_key(self) -> None:
         local_user = "@boris:" + self.hs.hostname

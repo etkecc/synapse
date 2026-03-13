@@ -48,6 +48,23 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+_MAX_RETRY_INTERVAL_SECONDS = Duration(minutes=1).as_secs()
+
+
+class LockAcquisitionTimeoutError(Exception):
+    """Raised when waiting for a worker lock times out."""
+
+    def __init__(self, lock_name: str, lock_key: str, waited_seconds: float):
+        super().__init__(
+            "Timed out waiting %.3fs for lock (%s, %s)"
+            % (waited_seconds, lock_name, lock_key)
+        )
+        self.lock_name = lock_name
+        self.lock_key = lock_key
+        self.waited_seconds = waited_seconds
+
+
 # This lock is used to avoid creating an event while we are purging the room.
 # We take a read lock when creating an event, and a write one when purging a room.
 # This is because it is fine to create several events concurrently, since referenced events
@@ -76,7 +93,13 @@ class WorkerLocksHandler:
 
         self._notifier.add_lock_released_callback(self._on_lock_released)
 
-    def acquire_lock(self, lock_name: str, lock_key: str) -> "WaitingLock":
+    def acquire_lock(
+        self,
+        lock_name: str,
+        lock_key: str,
+        *,
+        timeout: "Duration | None" = None,
+    ) -> "WaitingLock":
         """Acquire a standard lock, returns a context manager that will block
         until the lock is acquired.
 
@@ -95,6 +118,7 @@ class WorkerLocksHandler:
             lock_name=lock_name,
             lock_key=lock_key,
             write=None,
+            timeout=timeout,
         )
 
         self._locks.setdefault((lock_name, lock_key), WeakSet()).add(lock)
@@ -107,6 +131,7 @@ class WorkerLocksHandler:
         lock_key: str,
         *,
         write: bool,
+        timeout: "Duration | None" = None,
     ) -> "WaitingLock":
         """Acquire a read/write lock, returns a context manager that will block
         until the lock is acquired.
@@ -126,6 +151,7 @@ class WorkerLocksHandler:
             lock_name=lock_name,
             lock_key=lock_key,
             write=write,
+            timeout=timeout,
         )
 
         self._locks.setdefault((lock_name, lock_key), WeakSet()).add(lock)
@@ -169,6 +195,17 @@ class WorkerLocksHandler:
 
         self._notifier.notify_lock_released(self._instance_name, lock_name, lock_key)
 
+    def _discard_waiting_lock(
+        self, lock_name: str, lock_key: str, lock: "WaitingLock | WaitingMultiLock"
+    ) -> None:
+        locks = self._locks.get((lock_name, lock_key))
+        if not locks:
+            return
+
+        locks.discard(lock)
+        if not locks:
+            self._locks.pop((lock_name, lock_key), None)
+
     def _on_lock_released(
         self, instance_name: str, lock_name: str, lock_key: str
     ) -> None:
@@ -206,9 +243,11 @@ class WaitingLock:
     lock_name: str
     lock_key: str
     write: bool | None
+    timeout: "Duration | None" = None
     deferred: "defer.Deferred[None]" = attr.Factory(defer.Deferred)
     _inner_lock: Lock | None = None
     _retry_interval: float = 0.1
+    _warned_retry_interval_cap: bool = False
     _lock_span: "opentracing.Scope" = attr.Factory(
         lambda: start_active_span("WaitingLock.lock")
     )
@@ -221,40 +260,49 @@ class WaitingLock:
 
     async def __aenter__(self) -> None:
         self._lock_span.__enter__()
+        wait_started_sec = self.clock.time()
+        try:
+            with start_active_span("WaitingLock.waiting_for_lock"):
+                while self._inner_lock is None:
+                    self._raise_if_timed_out(wait_started_sec)
 
-        with start_active_span("WaitingLock.waiting_for_lock"):
-            while self._inner_lock is None:
-                self.deferred = defer.Deferred()
+                    self.deferred = defer.Deferred()
 
-                if self.write is not None:
-                    lock = await self.store.try_acquire_read_write_lock(
-                        self.lock_name, self.lock_key, write=self.write
-                    )
-                else:
-                    lock = await self.store.try_acquire_lock(
-                        self.lock_name, self.lock_key
-                    )
-
-                if lock:
-                    self._inner_lock = lock
-                    break
-
-                try:
-                    # Wait until the we get notified the lock might have been
-                    # released (by the deferred being resolved). We also
-                    # periodically wake up in case the lock was released but we
-                    # weren't notified.
-                    with PreserveLoggingContext():
-                        timeout = self._get_next_retry_interval()
-                        await timeout_deferred(
-                            deferred=self.deferred,
-                            timeout=timeout,
-                            clock=self.clock,
+                    if self.write is not None:
+                        lock = await self.store.try_acquire_read_write_lock(
+                            self.lock_name, self.lock_key, write=self.write
                         )
-                except Exception:
-                    pass
+                    else:
+                        lock = await self.store.try_acquire_lock(
+                            self.lock_name, self.lock_key
+                        )
 
-        return await self._inner_lock.__aenter__()
+                    if lock:
+                        self._inner_lock = lock
+                        break
+
+                    self._raise_if_timed_out(wait_started_sec)
+
+                    try:
+                        # Wait until the we get notified the lock might have been
+                        # released (by the deferred being resolved). We also
+                        # periodically wake up in case the lock was released but we
+                        # weren't notified.
+                        with PreserveLoggingContext():
+                            timeout = self._get_next_retry_interval()
+                            await timeout_deferred(
+                                deferred=self.deferred,
+                                timeout=timeout,
+                                clock=self.clock,
+                            )
+                    except Exception:
+                        pass
+
+            return await self._inner_lock.__aenter__()
+        except BaseException as e:
+            self.handler._discard_waiting_lock(self.lock_name, self.lock_key, self)
+            self._lock_span.__exit__(type(e), e, e.__traceback__)
+            raise
 
     async def __aexit__(
         self,
@@ -275,13 +323,31 @@ class WaitingLock:
 
     def _get_next_retry_interval(self) -> float:
         next = self._retry_interval
-        self._retry_interval = max(5, next * 2)
-        if self._retry_interval > Duration(minutes=10).as_secs():  # >7 iterations
+        self._retry_interval = min(max(5, next * 2), _MAX_RETRY_INTERVAL_SECONDS)
+        if (
+            self._retry_interval >= _MAX_RETRY_INTERVAL_SECONDS
+            and not self._warned_retry_interval_cap
+        ):
+            self._warned_retry_interval_cap = True
             logger.warning(
-                "Lock timeout is getting excessive: %ss. There may be a deadlock.",
+                "Lock retry interval reached cap (%ss) for (%s, %s). There may be a deadlock.",
                 self._retry_interval,
+                self.lock_name,
+                self.lock_key,
             )
         return next * random.uniform(0.9, 1.1)
+
+    def _raise_if_timed_out(self, wait_started_sec: float) -> None:
+        if self.timeout is None:
+            return
+
+        waited_seconds = self.clock.time() - wait_started_sec
+        if waited_seconds >= self.timeout.as_secs():
+            raise LockAcquisitionTimeoutError(
+                self.lock_name,
+                self.lock_key,
+                waited_seconds,
+            )
 
 
 @attr.s(auto_attribs=True, eq=False)
@@ -298,6 +364,7 @@ class WaitingMultiLock:
 
     _inner_lock_cm: AsyncContextManager | None = None
     _retry_interval: float = 0.1
+    _warned_retry_interval_cap: bool = False
     _lock_span: "opentracing.Scope" = attr.Factory(
         lambda: start_active_span("WaitingLock.lock")
     )
@@ -362,10 +429,15 @@ class WaitingMultiLock:
 
     def _get_next_retry_interval(self) -> float:
         next = self._retry_interval
-        self._retry_interval = max(5, next * 2)
-        if self._retry_interval > Duration(minutes=10).as_secs():  # >7 iterations
+        self._retry_interval = min(max(5, next * 2), _MAX_RETRY_INTERVAL_SECONDS)
+        if (
+            self._retry_interval >= _MAX_RETRY_INTERVAL_SECONDS
+            and not self._warned_retry_interval_cap
+        ):
+            self._warned_retry_interval_cap = True
             logger.warning(
-                "Lock timeout is getting excessive: %ss. There may be a deadlock.",
+                "Lock retry interval reached cap (%ss) while waiting on %s locks. There may be a deadlock.",
                 self._retry_interval,
+                len(self.lock_names),
             )
         return next * random.uniform(0.9, 1.1)

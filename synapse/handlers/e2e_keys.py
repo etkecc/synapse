@@ -20,6 +20,7 @@
 #
 #
 import logging
+import math
 from typing import TYPE_CHECKING, Iterable, Mapping
 
 import attr
@@ -33,6 +34,7 @@ from twisted.internet import defer
 from synapse.api.constants import EduTypes
 from synapse.api.errors import CodeMessageException, Codes, NotFoundError, SynapseError
 from synapse.handlers.device import DeviceWriterHandler
+from synapse.handlers.worker_lock import LockAcquisitionTimeoutError
 from synapse.logging.context import make_deferred_yieldable, run_in_background
 from synapse.logging.opentracing import log_kv, set_tag, tag_args, trace
 from synapse.types import (
@@ -59,6 +61,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ONE_TIME_KEY_UPLOAD = "one_time_key_upload_lock"
+_ONE_TIME_KEY_UPLOAD_LOCK_TIMEOUT = Duration(seconds=5)
 
 
 class E2eKeysHandler:
@@ -949,49 +952,82 @@ class E2eKeysHandler:
         # We take out a lock so that we don't have to worry about a client
         # sending duplicate requests.
         lock_key = f"{user_id}_{device_id}"
-        async with self._worker_lock_handler.acquire_lock(
-            ONE_TIME_KEY_UPLOAD, lock_key
-        ):
-            logger.info(
-                "Adding one_time_keys %r for device %r for user %r at %d",
-                one_time_keys.keys(),
-                device_id,
-                user_id,
-                time_now,
-            )
+        try:
+            async with self._worker_lock_handler.acquire_lock(
+                ONE_TIME_KEY_UPLOAD,
+                lock_key,
+                timeout=_ONE_TIME_KEY_UPLOAD_LOCK_TIMEOUT,
+            ):
+                logger.info(
+                    "Adding one_time_keys %r for device %r for user %r at %d",
+                    one_time_keys.keys(),
+                    device_id,
+                    user_id,
+                    time_now,
+                )
 
-            # make a list of (alg, id, key) tuples
-            key_list = []
-            for key_id, key_obj in one_time_keys.items():
-                algorithm, key_id = key_id.split(":")
-                key_list.append((algorithm, key_id, key_obj))
+                # make a list of (alg, id, key) tuples
+                key_list = []
+                for key_id, key_obj in one_time_keys.items():
+                    algorithm, key_id = key_id.split(":")
+                    key_list.append((algorithm, key_id, key_obj))
 
-            # First we check if we have already persisted any of the keys.
-            existing_key_map = await self.store.get_e2e_one_time_keys(
-                user_id, device_id, [k_id for _, k_id, _ in key_list]
-            )
+                # First we check if we have already persisted any of the keys.
+                existing_key_map = await self.store.get_e2e_one_time_keys(
+                    user_id, device_id, [k_id for _, k_id, _ in key_list]
+                )
 
-            new_keys = []  # Keys that we need to insert. (alg, id, json) tuples.
-            for algorithm, key_id, key in key_list:
-                ex_json = existing_key_map.get((algorithm, key_id), None)
-                if ex_json:
-                    if not _one_time_keys_match(ex_json, key):
-                        raise SynapseError(
-                            400,
-                            (
-                                "One time key %s:%s already exists. "
-                                "Old key: %s; new key: %r"
+                new_keys = []  # Keys that we need to insert. (alg, id, json) tuples.
+                for algorithm, key_id, key in key_list:
+                    ex_json = existing_key_map.get((algorithm, key_id), None)
+                    if ex_json:
+                        if not _one_time_keys_match(ex_json, key):
+                            raise SynapseError(
+                                400,
+                                (
+                                    "One time key %s:%s already exists. "
+                                    "Old key: %s; new key: %r"
+                                )
+                                % (algorithm, key_id, ex_json, key),
                             )
-                            % (algorithm, key_id, ex_json, key),
+                    else:
+                        new_keys.append(
+                            (
+                                algorithm,
+                                key_id,
+                                encode_canonical_json(key).decode("ascii"),
+                            )
                         )
-                else:
-                    new_keys.append(
-                        (algorithm, key_id, encode_canonical_json(key).decode("ascii"))
-                    )
 
-            log_kv({"message": "Inserting new one_time_keys.", "keys": new_keys})
-            await self.store.add_e2e_one_time_keys(
-                user_id, device_id, time_now, new_keys
+                log_kv({"message": "Inserting new one_time_keys.", "keys": new_keys})
+                await self.store.add_e2e_one_time_keys(
+                    user_id, device_id, time_now, new_keys
+                )
+        except LockAcquisitionTimeoutError as e:
+            retry_after_ms = max(
+                1,
+                int(math.ceil(_ONE_TIME_KEY_UPLOAD_LOCK_TIMEOUT.as_millis())),
+            )
+            retry_after_s = max(1, int(math.ceil(retry_after_ms / 1000.0)))
+
+            logger.warning(
+                "Timed out waiting %.3fs for one-time key upload lock '%s' for %s:%s",
+                e.waited_seconds,
+                ONE_TIME_KEY_UPLOAD,
+                user_id,
+                device_id,
+            )
+            raise SynapseError(
+                503,
+                "Server is busy processing one-time key uploads for this device. Please retry.",
+                Codes.UNKNOWN,
+                additional_fields={
+                    "lock_name": ONE_TIME_KEY_UPLOAD,
+                    "retry_after_ms": retry_after_ms,
+                },
+                headers={
+                    "Retry-After": str(retry_after_s),
+                },
             )
 
     async def upload_signing_keys_for_user(

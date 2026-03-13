@@ -25,8 +25,10 @@ import platform
 from twisted.internet import defer
 from twisted.internet.testing import MemoryReactor
 
+from synapse.handlers.worker_lock import LockAcquisitionTimeoutError
 from synapse.server import HomeServer
 from synapse.util.clock import Clock
+from synapse.util.duration import Duration
 
 from tests import unittest
 from tests.replication._base import BaseMultiWorkerStreamTestCase
@@ -81,6 +83,20 @@ class WorkerLockTestCase(unittest.HomeserverTestCase):
             self.assertEqual(
                 self.get_success(d), nb_locks_to_test
             )  # Assert against the used number of locks
+
+    def test_wait_for_lock_timeout(self) -> None:
+        lock1 = self.worker_lock_handler.acquire_lock("name", "key")
+        self.get_success(lock1.__aenter__())
+
+        lock2 = self.worker_lock_handler.acquire_lock(
+            "name", "key", timeout=Duration(milliseconds=100)
+        )
+        d2 = defer.ensureDeferred(lock2.__aenter__())
+
+        self.pump(0.2)
+
+        self.get_failure(d2, LockAcquisitionTimeoutError)
+        self.get_success(lock1.__aexit__(None, None, None))
 
     async def _take_locks(self, nb_locks: int) -> int:
         locks = [
